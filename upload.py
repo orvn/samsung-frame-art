@@ -2,18 +2,20 @@
 # /// script
 # requires-python = ">=3.10"
 # # Pinned: the fork renamed its package (samsungtvws -> samsungframetv) in Nov 2026.
-# dependencies = ["samsungframetv @ git+https://github.com/NickWaterton/samsung-tv-ws-api.git@bd8fd17aaa5e64eb361cb757b232a8925c22168f"]
+# dependencies = ["pillow", "samsungframetv @ git+https://github.com/NickWaterton/samsung-tv-ws-api.git@bd8fd17aaa5e64eb361cb757b232a8925c22168f"]
 # ///
 """
 Uploads everything in art/ to the Frame's My Photos over Wi-Fi: no SmartThings app,
 no 50-image picker, edge to edge (no mat). Remembers what it sent (temp/uploaded.json),
-so later runs only send new or changed images.
+so later runs only send new or changed images. Photos already on the TV (e.g. added with
+the SmartThings app) are matched to files in art/ by their thumbnails and not sent again.
 
     uv run upload.py --tv 192.168.1.50   # first run: accept the prompt on the TV
     uv run upload.py                     # later runs reuse the saved address
     uv run upload.py --dry-run           # show what would happen, without connecting
     uv run upload.py --list              # count what's in My Photos
     uv run upload.py --prune             # also remove uploads whose file left art/
+    uv run upload.py --no-match          # don't look for art/ images already on the TV
     uv run upload.py --remove-others     # clear My Photos items this script didn't send
                                          # (e.g. earlier SmartThings uploads); asks first
 """
@@ -23,6 +25,7 @@ import argparse
 import hashlib
 import json
 import sys
+import io
 import time
 from pathlib import Path
 
@@ -34,6 +37,7 @@ CONF = TEMP / "tv.json"            # remembered TV address
 TOKEN = TEMP / "tv-token.txt"      # pairing token, so the TV only asks once
 MY_PHOTOS = "MY-C0002"             # the TV's "My Photos" category
 FILE_TYPES = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG"}
+MATCH_MAX_DISTANCE = 40            # of 256 fingerprint bits; same image resized/recompressed is ~0-15
 
 
 def load_json(path: Path, default):
@@ -50,6 +54,70 @@ def save_json(path: Path, data) -> None:
 
 def sha1(path: Path) -> str:
     return hashlib.sha1(path.read_bytes()).hexdigest()
+
+
+def trim_mat(im):
+    """Cut off a plain border (a mat chosen in the app) so the picture inside can be compared."""
+    from PIL import ImageChops
+    rgb = im.convert("RGB")
+    corner = rgb.getpixel((0, 0))
+    bg = rgb.copy()
+    bg.paste(corner, (0, 0, *rgb.size))
+    box = ImageChops.difference(rgb, bg).convert("L").point(lambda v: 255 if v > 18 else 0).getbbox()
+    if box and (box[2] - box[0]) * (box[3] - box[1]) < 0.97 * rgb.size[0] * rgb.size[1]:
+        return im.crop(box)
+    return im
+
+
+def fingerprint(data: bytes, trim: bool = False) -> int | None:
+    """256-bit difference hash: survives resizing and recompression, not different pictures."""
+    try:
+        from PIL import Image, ImageOps
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        if trim:
+            im = trim_mat(im)
+        im = im.convert("L").resize((17, 16), Image.LANCZOS)
+    except Exception:
+        return None
+    px = list(im.tobytes())
+    bits = 0
+    for r in range(16):
+        for c in range(16):
+            bits = bits << 1 | (px[r * 17 + c] > px[r * 17 + c + 1])
+    return bits
+
+
+def match_existing(art, others: list[str], files: list[Path], state: dict, hashes: dict) -> int:
+    """Record TV photos that are already one of our files, so they aren't uploaded twice."""
+    pending = [p for p in files if p.name not in state]
+    if not others or not pending:
+        return 0
+    print(f"Checking {len(others)} photo(s) already on the TV against {len(pending)} image(s) in art/…", flush=True)
+    local = {p.name: fingerprint(p.read_bytes()) for p in pending}
+    local = {k: v for k, v in local.items() if v is not None}
+    pairs = []
+    for cid in others:
+        try:
+            thumb = art.get_thumbnail(cid)
+        except Exception:
+            continue
+        fp = fingerprint(bytes(thumb), trim=True) if thumb else None
+        if fp is None:
+            continue
+        for name, lfp in local.items():
+            d = bin(fp ^ lfp).count("1")
+            if d <= MATCH_MAX_DISTANCE:
+                pairs.append((d, cid, name))
+    matched, used_cids = 0, set()
+    for d, cid, name in sorted(pairs):  # closest pairs first; each photo and file used once
+        if cid in used_cids or name in state:
+            continue
+        state[name] = {"sha1": hashes[name], "content_id": cid, "matched": True}
+        used_cids.add(cid)
+        matched += 1
+    if matched:
+        save_json(STATE, state)
+    return matched
 
 
 def connect(host: str):
@@ -91,6 +159,8 @@ def main() -> None:
     ap.add_argument("--list", action="store_true", help="count what's in My Photos and stop")
     ap.add_argument("--prune", action="store_true",
                     help="delete photos this script uploaded whose file is no longer in art/")
+    ap.add_argument("--no-match", action="store_true",
+                    help="don't check photos already on the TV for copies of art/ images")
     ap.add_argument("--remove-others", action="store_true",
                     help="delete My Photos items this script didn't upload (asks for confirmation)")
     args = ap.parse_args()
@@ -128,6 +198,8 @@ def main() -> None:
             print(f"  would upload: {n}")
         for n in gone:
             print(f"  no longer in art/: {n}" + ("  (would delete from TV)" if args.prune else "  (--prune deletes it)"))
+        if new and not args.no_match:
+            print("(A real run first checks the TV, so images already there, e.g. from the app, are skipped.)")
         return
 
     art = connect(host)
@@ -137,6 +209,12 @@ def main() -> None:
     if args.list:
         return
     others = sorted(on_tv - ours)
+    if others and not args.no_match:
+        n = match_existing(art, others, files, state, hashes)
+        if n:
+            print(f"{n} of them are already images from art/, so they won't be sent again.")
+            ours = {v["content_id"] for v in state.values()}
+            others = sorted(on_tv - ours)
     if args.remove_others and others:
         print(f"\n{len(others)} photo(s) in My Photos weren't uploaded by this script "
               "(e.g. ones added with the SmartThings app, or your own photos).")
@@ -147,8 +225,7 @@ def main() -> None:
         else:
             print("Left them alone.")
     elif others:
-        print(f"({len(others)} other photo(s) in My Photos, e.g. from the SmartThings app; "
-              "--remove-others clears them to avoid duplicates)")
+        print(f"({len(others)} other photo(s) in My Photos didn't match anything in art/; left as they are)")
 
     sent = skipped = failed = 0
     for i, p in enumerate(files, 1):

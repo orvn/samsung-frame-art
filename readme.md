@@ -52,6 +52,7 @@ uv run upload.py --dry-run # show the plan without connecting
 ```
 
 - Uploads go to My Photos edge to edge (no mat), over Wi-Fi with no SmartThings 50-image limit; the TV must be on and on the same network
+- Photos already on the TV (e.g. from the SmartThings app, even with a mat) are matched to `art/` images by thumbnail and skipped, nothing is deleted; `--no-match` turns this off
 
 ### Directories
 
